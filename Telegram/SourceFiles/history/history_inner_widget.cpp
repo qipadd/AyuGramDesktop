@@ -144,6 +144,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QPainter>
 #include <QtWidgets/QApplication>
 
+#include <QtCore/QPointer>
+#include <QtCore/QTimer>
+#include <QtWidgets/QDialog>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QProgressBar>
+#include <QtWidgets/QPushButton>
+#include <QtWidgets/QVBoxLayout>
+
+#include "base/random.h"
+#include "data/data_thread.h"
+#include "history/history_forward_batches.h"
+
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/filters/filters_cache_controller.h"
@@ -154,6 +166,222 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 
 namespace {
+
+[[nodiscard]] bool CanForwardHistory(not_null<PeerData*> peer) {
+	return peer->allowsForwarding()
+		&& !peer->isAyuNoForwards()
+		&& !peer->isForum()
+		&& !peer->isMonoforum();
+}
+
+[[nodiscard]] bool CanForwardPart(const MTPDmessage &part) {
+	if (part.is_noforwards()) {
+		return false;
+	}
+	const auto media = part.vmedia();
+	return !media || media->match([](const MTPDmessageMediaPhoto &photo) {
+		return !photo.vttl_seconds();
+	}, [](const MTPDmessageMediaDocument &file) {
+		return !file.vttl_seconds();
+	}, [](const auto &) {
+		return true;
+	});
+}
+
+class ForwardHistoryDialog final : public QDialog {
+public:
+	ForwardHistoryDialog(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		not_null<PeerData*> from,
+		not_null<PeerData*> to)
+	: QDialog(parent)
+	, _from(from)
+	, _to(to) {
+		setAttribute(Qt::WA_DeleteOnClose);
+		setWindowModality(Qt::WindowModal);
+		setWindowTitle(tr::lng_history_batch_title(tr::now));
+		const auto layout = new QVBoxLayout(this);
+		_label->setTextFormat(Qt::PlainText);
+		layout->addWidget(_label);
+		layout->addWidget(_progress);
+		layout->addWidget(_send);
+		layout->addWidget(_cancel);
+		_progress->setRange(0, 0);
+		_send->setEnabled(false);
+		_send->setAutoDefault(false);
+		_cancel->setDefault(true);
+		connect(_cancel, &QPushButton::clicked, this, &QDialog::reject);
+		connect(_send, &QPushButton::clicked, this, [=] {
+			_send->setEnabled(false);
+			_progress->setRange(0, _plan.size());
+			sendNext();
+		});
+		controller->lifetime().add(crl::guard(this, [=] { reject(); }));
+	}
+
+	void start() {
+		show();
+		readPage();
+	}
+
+private:
+	void done(int result) override {
+		_stopped = true;
+		QDialog::done(result);
+	}
+
+	void status(const QString &text) {
+		_label->setText(_from->name() + u" → "_q + _to->name()
+			+ u" ("_q + QString::number(_to->id.value) + u")\n"_q + text);
+		adjustSize();
+	}
+
+	void stop(const QString &reason) {
+		_stopped = true;
+		_send->hide();
+		_cancel->setText(tr::lng_close(tr::now));
+		_progress->hide();
+		status(reason);
+	}
+
+	void failed(const MTP::Error &error) {
+		if (!_stopped) {
+			stop(tr::lng_history_batch_error(
+				tr::now,
+				lt_progress, QString::number(_sent),
+				lt_error, error.type()));
+		}
+	}
+
+	void readPage() {
+		if (_stopped) {
+			return;
+		}
+		status(tr::lng_history_batch_scan(
+			tr::now,
+			lt_progress, QString::number(_plan.size())));
+		_from->session().api().request(MTPmessages_GetHistory(
+			_from->input(),
+			MTP_int(_plan.offset()),
+			MTP_int(0),
+			MTP_int(0),
+			MTP_int(HistoryForward::kLimit),
+			MTP_int(0),
+			MTP_int(0),
+			MTP_long(0)
+		)).done(crl::guard(this, [=](const MTPmessages_Messages &result) {
+			if (_stopped) {
+				return;
+			}
+			result.match([&](const MTPDmessages_messagesNotModified &) {
+				stop(tr::lng_history_batch_incomplete(tr::now));
+			}, [&](const auto &data) {
+				received(data.vmessages().v);
+			});
+		})).fail(crl::guard(this, [=](const MTP::Error &error) {
+			failed(error);
+		})).send();
+	}
+
+	void received(const QVector<MTPMessage> &page) {
+		if (page.isEmpty()) {
+			_plan.finish();
+			_progress->hide();
+			status(tr::lng_history_batch_review(
+				tr::now,
+				lt_amount, QString::number(_plan.size()),
+				lt_number, QString::number(_plan.skipped())));
+			_send->setEnabled(_plan.size() > 0);
+			return;
+		}
+		const auto before = _plan.offset();
+		for (const auto &message : page) {
+			const auto id = int(IdFromMessage(message).bare);
+			if (message.type() != mtpc_message) {
+				_plan.append(id, false, 0);
+				continue;
+			}
+			const auto &part = message.c_message();
+			const auto album = part.vgrouped_id();
+			_plan.append(id, CanForwardPart(part), album ? album->v : 0);
+		}
+		if (before == _plan.offset()) {
+			stop(tr::lng_history_batch_incomplete(tr::now));
+			return;
+		}
+		QTimer::singleShot(150, this, [=] { readPage(); });
+	}
+
+	void sendNext() {
+		if (_stopped) {
+			return;
+		}
+		if (_sent == _plan.size()) {
+			stop(tr::lng_history_batch_done(
+				tr::now,
+				lt_progress, QString::number(_sent)));
+			return;
+		}
+		if (!CanForwardHistory(_from)) {
+			stop(tr::lng_history_batch_incomplete(tr::now));
+			return;
+		}
+		_progress->show();
+		_progress->setValue(_sent);
+		status(tr::lng_history_batch_sending(
+			tr::now,
+			lt_progress, QString::number(_sent),
+			lt_amount, QString::number(_plan.size())));
+		const auto end = _plan.batchEnd(_sent);
+		auto ids = QVector<MTPint>();
+		auto randomIds = QVector<MTPlong>();
+		for (auto i = _sent; i != end; ++i) {
+			ids.push_back(MTP_int(_plan.id(i)));
+			randomIds.push_back(MTP_long(base::RandomValue<uint64>()));
+		}
+		const auto session = &_from->session();
+		using Flag = MTPmessages_ForwardMessages::Flag;
+		session->api().request(MTPmessages_ForwardMessages(
+			MTP_flags(Flag() | Flag()),
+			_from->input(),
+			MTP_vector<MTPint>(ids),
+			MTP_vector<MTPlong>(randomIds),
+			_to->input(),
+			MTP_int(0),
+			MTPInputReplyTo(),
+			MTP_int(0),
+			MTP_int(0),
+			MTP_inputPeerEmpty(),
+			MTPInputQuickReplyShortcut(),
+			MTP_long(0),
+			MTP_int(0),
+			MTP_long(0),
+			MTPSuggestedPost()
+		)).done([weak = QPointer(this), session, end](const MTPUpdates &result) {
+			session->api().applyUpdates(result);
+			if (weak && !weak->_stopped) {
+				weak->_sent = end;
+				QTimer::singleShot(1000, weak.data(), [weak] {
+					weak->sendNext();
+				});
+			}
+		}).fail(crl::guard(this, [=](const MTP::Error &error) {
+			failed(error);
+		})).send();
+	}
+
+	const not_null<PeerData*> _from;
+	const not_null<PeerData*> _to;
+	QLabel *const _label = new QLabel(this);
+	QProgressBar *const _progress = new QProgressBar(this);
+	QPushButton *const _send = new QPushButton(
+		tr::lng_selected_forward(tr::now), this);
+	QPushButton *const _cancel = new QPushButton(tr::lng_cancel(tr::now), this);
+	HistoryForward::Plan _plan;
+	int _sent = 0;
+	bool _stopped = false;
+};
 
 constexpr auto kScrollDateHideTimeout = 800;
 constexpr auto kScrollDateHideOnDayCrossingTimeout = crl::time(3000);
@@ -4078,6 +4306,33 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 					});
 				});
 		});
+	}
+
+	if (leaderOrSelf
+		&& leaderOrSelf->isRegular()
+		&& CanForwardHistory(_peer)) {
+		const auto from = _peer;
+		const auto parent = QPointer<QWidget>(QWidget::window());
+		_menu->addAction(tr::lng_history_batch_title(tr::now), [=] {
+			Window::ShowChooseRecipientBox(controller, [=](
+					not_null<Data::Thread*> thread) {
+				const auto to = thread->peer();
+				if (!parent || !CanForwardHistory(from)) {
+					return true;
+				}
+				if (!to->isUser() || to->isBot() || to == from) {
+					controller->showToast(tr::lng_history_batch_peer(tr::now));
+					return false;
+				}
+				const auto dialog = new ForwardHistoryDialog(
+					parent.data(),
+					controller,
+					from,
+					to);
+				dialog->start();
+				return true;
+			}, tr::lng_history_batch_peer());
+		}, &st::menuIconForward);
 	}
 
 	if (leaderOrSelf && !_menu->empty()) {
