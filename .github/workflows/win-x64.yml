@@ -1,0 +1,118 @@
+name: AyuGram Windows x64
+on:
+  push:
+    branches: [feature/batch-forward]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ayu-win64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'qipadd/AyuGramDesktop' && github.ref == 'refs/heads/feature/batch-forward'
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: TBuild/tdesktop
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare hosted runner
+        shell: pwsh
+        run: |
+          git config --global user.email "build@localhost"
+          git config --global user.name "CI"
+          New-Item -ItemType Directory -Force TBuild/Libraries/win64, TBuild/ThirdParty
+          foreach ($path in @('C:\Android\android-sdk','C:\ghcup','C:\vcpkg','C:\Miniconda','C:\Program Files\LLVM','C:\Program Files\PostgreSQL','C:\Program Files\MySQL')) {
+            if ((Test-Path -LiteralPath $path) -and ((Resolve-Path -LiteralPath $path).Path -eq $path)) {
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive C,D
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ missing' }
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
+          $doc = Get-Content TBuild/tdesktop/docs/building-win.md -Raw
+          if ($doc -notmatch 'TDESKTOP_API_ID=(\d+) -D TDESKTOP_API_HASH=([0-9a-f]{32})') { throw 'Check upstream Windows build instructions' }
+          "BUILD_ID=$($Matches[1])" >> $env:GITHUB_ENV
+          "BUILD_HASH=$($Matches[2])" >> $env:GITHUB_ENV
+      - name: Test batch ordering and album boundaries
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          cl /nologo /std:c++20 /EHsc /constexpr:steps10000000 TBuild\tdesktop\Telegram\SourceFiles\history\history_forward_batches_test.cpp /Fe:check.exe || exit /b 1
+          check.exe
+      - uses: actions/cache/restore@v4
+        id: deps
+        with:
+          path: |
+            TBuild/ThirdParty
+            TBuild/Libraries/win64
+          key: ayu-x64-dbg-1-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/**', 'TBuild/tdesktop/Telegram/build/qt_version.py') }}
+      - name: Build dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          set CARGO_INCREMENTAL=0
+          call TBuild\tdesktop\Telegram\build\prepare\win.bat skip-release silent
+      - name: Keep required libraries
+        if: steps.deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          bash TBuild/tdesktop/Telegram/build/libraries_prune.sh TBuild/Libraries/win64 tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+      - uses: actions/cache/save@v4
+        if: steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            TBuild/ThirdParty
+            TBuild/Libraries/win64
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Compile AyuGram
+        working-directory: TBuild/tdesktop/Telegram
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call configure.bat x64 -D TDESKTOP_API_ID=%BUILD_ID% -D TDESKTOP_API_HASH=%BUILD_HASH% -D CMAKE_CONFIGURATION_TYPES=Debug -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON || exit /b 1
+          cmake --build ..\out --config Debug --target Telegram --parallel 3
+      - name: Verify PE architecture and package
+        shell: pwsh
+        run: |
+          $exe = Get-Item TBuild/tdesktop/out/Debug/AyuGram.exe
+          $reader = [IO.BinaryReader]::new($exe.OpenRead())
+          try {
+            $reader.BaseStream.Position = 60
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 17744 -or $reader.ReadUInt16() -ne 34404) { throw 'Expected x64 PE' }
+          } finally { $reader.Dispose() }
+          New-Item -ItemType Directory dist
+          $zip = 'AyuGram-batch-forward-win-x64.zip'
+          Compress-Archive -Path $exe.FullName -DestinationPath "dist/$zip"
+          $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-x64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-x64
+      - name: Publish verified Windows package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "batch-win64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "AyuGram Windows x64 · Batch forward #$GITHUB_RUN_NUMBER" --notes "Unofficial unsigned Debug build from $GITHUB_SHA. Extract to a separate directory. Right-click a regular message and choose Select all and forward. Automatic updates disabled." AyuGram-batch-forward-win-x64.zip SHA256SUMS.txt
+
